@@ -39,7 +39,9 @@ import com.atruedev.kmpble.peripheral.internal.awaitGatt
  * queue runs each action as a child job and cancels it when the caller gives up
  * (see [com.atruedev.kmpble.gatt.internal.GattOperationQueue]), so the block
  * observes [kotlinx.coroutines.CancellationException] and the [catch] below
- * aborts the transaction before rethrowing.
+ * aborts the transaction before rethrowing. The cancelled caller only returns
+ * once that abort ran, so giving up never leaves a prepared transaction open on
+ * the device behind the caller's back.
  *
  * The abort itself is best-effort: if it fails (device hung), the reliable
  * session stays open on the device and subsequent GATT operations may be staged

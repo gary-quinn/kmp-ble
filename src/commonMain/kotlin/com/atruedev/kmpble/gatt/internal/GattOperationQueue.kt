@@ -11,10 +11,13 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
 
@@ -38,24 +41,56 @@ import kotlin.time.Duration.Companion.seconds
  * When the caller's coroutine is cancelled or its [withTimeout] fires, the
  * in-flight action's child job is cancelled, so the action observes
  * [kotlinx.coroutines.CancellationException] and can clean up (e.g. abort a
- * reliable-write transaction). An action that has not yet started is marked
- * cancelled and skipped by the drain loop. Without this, a cancelled caller
- * would leave the action running to completion in the background -- harmless
- * for a plain read, fatal for a multi-chunk reliable write that could commit
- * after the caller already gave up.
+ * reliable-write transaction). An entry that has not started yet is claimed by
+ * the caller instead ([QueueEntry.tryCancel]) and never runs, so a cancelled
+ * caller returns at once even behind a busy queue. Without this, a cancelled
+ * caller would leave the action running to completion in the background --
+ * harmless for a plain read, fatal for a multi-chunk reliable write that could
+ * commit after the caller already gave up.
+ *
+ * When the action did start, the cancellation only returns to the caller after
+ * that cleanup ran: see [awaitActionCleanup]. A `join()` in a cancelled
+ * coroutine resumes at once, so without [kotlinx.coroutines.NonCancellable] the
+ * caller would observe cancellation while the transaction was still open on the
+ * device.
  */
 internal class GattOperationQueue(
     private val scope: CoroutineScope,
 ) {
     private class QueueEntry(
         val action: suspend () -> Unit,
-        val cancel: (Throwable) -> Unit,
+        /** Fails the waiting caller when the entry is skipped instead of run. */
+        val onSkip: (Throwable) -> Unit,
     ) {
-        /** The drain loop's child job running [action]; null until it starts. */
-        val job = atomic<Job?>(null)
+        /**
+         * Entry lifecycle, claimed by whoever gets there first:
+         *
+         * - [Status.Queued] -> [Status.Running] by the drain loop, which then
+         *   runs [action];
+         * - [Status.Queued] -> [Status.Cancelled] by the caller, which returns
+         *   immediately afterwards: the drain loop never starts an entry it did
+         *   not claim, so no platform transaction can begin after the caller
+         *   gave up, not even behind a busy queue.
+         *
+         * Losing the claim tells the caller [action] is (or is about to be)
+         * running, so it must wait for that action's cleanup via [job].
+         */
+        private val status = atomic(Status.Queued)
 
-        /** Set when the caller is cancelled before the action started. */
-        val cancelled = atomic<Throwable?>(null)
+        /** The child job running [action]; completed once the drain loop starts it. */
+        val job = CompletableDeferred<Job>()
+
+        /** Drain loop: claim the entry for execution. */
+        fun tryStart(): Boolean = status.compareAndSet(Status.Queued, Status.Running)
+
+        /** Caller: claim the entry for cancellation; true means [action] never ran. */
+        fun tryCancel(): Boolean = status.compareAndSet(Status.Queued, Status.Cancelled)
+
+        private enum class Status {
+            Queued,
+            Running,
+            Cancelled,
+        }
     }
 
     private data class QueueState(
@@ -89,12 +124,16 @@ internal class GattOperationQueue(
         val ch = Channel<QueueEntry>(Channel.UNLIMITED)
         val job =
             scope.launch {
-                for (entry in ch) {
-                    entry.cancelled.value?.let { cause ->
-                        entry.cancel(cause)
-                        continue
+                try {
+                    for (entry in ch) {
+                        // A caller that cancelled while queued claimed the entry;
+                        // never start an action nobody is waiting for.
+                        if (entry.tryStart()) entry.action()
                     }
-                    entry.action()
+                } finally {
+                    // Backstop: a cancelled drain loop must not leave queued
+                    // callers waiting for an action that will never start.
+                    skipPending(ch)
                 }
             }
         state.value =
@@ -130,15 +169,12 @@ internal class GattOperationQueue(
                                 deferred.completeExceptionally(e)
                             }
                         }
-                    entry.job.value = child
+                    entry.job.complete(child)
                     inFlightJobs.update { it + child }
-                    // If the caller was cancelled while this action was queued but
-                    // not yet started, kill it immediately.
-                    if (entry.cancelled.value != null) child.cancel()
                     child.join()
                     inFlightJobs.update { it - child }
                 },
-                cancel = { deferred.completeExceptionally(it) },
+                onSkip = { deferred.completeExceptionally(it) },
             )
 
         if (!state.value.channel
@@ -153,16 +189,37 @@ internal class GattOperationQueue(
                 deferred.await()
             }
         } catch (e: Throwable) {
-            // Cancel the in-flight action (if running) or mark it cancelled (if
-            // still queued) so it does not keep executing after the caller gave up.
-            entry.job.value?.let { child ->
+            // Claim the entry for cancellation. Winning means the action never
+            // started: there is no transaction to unwind, so the caller returns
+            // immediately even while the queue is still busy with a previous
+            // action.
+            if (entry.tryCancel()) throw e
+            // The action is running: wait for its cleanup (e.g.
+            // abortReliableWrite) before returning, so it cannot outlive the
+            // caller or overlap the next queued operation.
+            awaitActionCleanup(entry)
+            throw e
+        }
+    }
+
+    /**
+     * Waits for a cancelled action's cleanup before the caller returns.
+     *
+     * `Job.join()` is itself cancellable, so awaiting the action with a plain
+     * `join()` inside the cancelled caller's `catch` resumes immediately: the
+     * caller would return while the action still had to run its cleanup, e.g.
+     * leaving a prepared-write transaction open on the device (to be committed
+     * later) after the caller already observed cancellation. [NonCancellable]
+     * makes the wait real; [CLEANUP_TIMEOUT] bounds it so a platform callback
+     * that never returns cannot hang the caller.
+     */
+    private suspend fun awaitActionCleanup(entry: QueueEntry) {
+        withContext(NonCancellable) {
+            withTimeoutOrNull(CLEANUP_TIMEOUT) {
+                val child = entry.job.await()
                 child.cancel()
-                // Wait for cleanup (e.g. abortReliableWrite) before returning so
-                // the next queued operation cannot overlap with teardown.
                 child.join()
             }
-            entry.cancelled.compareAndSet(null, e)
-            throw e
         }
     }
 
@@ -220,9 +277,14 @@ internal class GattOperationQueue(
 
     private fun drainChannel(ch: Channel<QueueEntry>) {
         ch.close()
+        skipPending(ch)
+    }
+
+    /** Fails and unblocks every entry still queued in [ch]. */
+    private fun skipPending(ch: Channel<QueueEntry>) {
         while (true) {
             val entry = ch.tryReceive().getOrNull() ?: break
-            entry.cancel(NotConnectedException())
+            entry.onSkip(NotConnectedException())
         }
     }
 }
@@ -230,3 +292,11 @@ internal class GattOperationQueue(
 internal class NotConnectedException : Exception("Peripheral is not connected")
 
 private val DEFAULT_OPERATION_TIMEOUT = 10.seconds
+
+/**
+ * Upper bound on waiting for a cancelled action's cleanup ([awaitActionCleanup]).
+ * Cancellation reaches the action at its next suspension point, so the normal
+ * case completes in microseconds; this only guards against a platform GATT
+ * callback that never returns -- a hung device must not hang the caller.
+ */
+private val CLEANUP_TIMEOUT = 2.seconds
