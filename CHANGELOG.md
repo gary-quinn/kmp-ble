@@ -13,6 +13,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 _Changes on `main` that have not yet been tagged for release._
 
+### Fixed
+- fix(deps): bump OpenTelemetry to 1.68.0 for CVE-2026-118259
+
 ---
 
 ## [0.14.2] - 2026-10-16
