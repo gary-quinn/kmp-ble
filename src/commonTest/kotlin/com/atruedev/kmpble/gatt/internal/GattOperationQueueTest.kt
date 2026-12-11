@@ -2,15 +2,24 @@ package com.atruedev.kmpble.gatt.internal
 
 import com.atruedev.kmpble.connection.withGattOperationTimeout
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.currentTime
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.yield
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -21,6 +30,7 @@ import kotlin.time.Duration
 import kotlin.time.Duration.Companion.hours
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
+import kotlin.time.TimeSource
 
 class GattOperationQueueTest {
     @Test
@@ -134,6 +144,108 @@ class GattOperationQueueTest {
                 cleanupCompleted,
                 "cleanup must finish before the cancelled caller returns",
             )
+        }
+
+    /**
+     * Regression for the reliable-write abort race: `Job.join()` is itself
+     * cancellable, so waiting for the action's cleanup with a plain `join()`
+     * inside the cancelled caller's `catch` resumes immediately -- the caller
+     * returns before the action aborted, e.g. leaving a prepared-write
+     * transaction open on the device after the caller saw the cancellation.
+     *
+     * Runs on real threads: a single-threaded test dispatcher happens to order
+     * the action's cleanup before the caller's completion, which is exactly why
+     * the race only shows up under load (CI emulator) and not in `runTest`.
+     */
+    @Test
+    fun callerCancellationWaitsForSuspendingActionCleanup() =
+        runBlocking {
+            val queueScope = CoroutineScope(Dispatchers.Default + SupervisorJob())
+            val queue = GattOperationQueue(queueScope)
+            queue.start()
+            try {
+                val actionStarted = CompletableDeferred<Unit>()
+                var cleanupFinished = false
+                val caller =
+                    launch(Dispatchers.Default) {
+                        runCatching {
+                            queue.enqueue(timeout = 30.seconds) {
+                                actionStarted.complete(Unit)
+                                try {
+                                    awaitCancellation()
+                                } catch (e: CancellationException) {
+                                    // Suspending cleanup, like a platform abort that
+                                    // waits on a GATT callback.
+                                    withContext(NonCancellable) { delay(50) }
+                                    cleanupFinished = true
+                                    throw e
+                                }
+                            }
+                        }
+                    }
+                actionStarted.await()
+                caller.cancel()
+                caller.join()
+
+                assertTrue(
+                    cleanupFinished,
+                    "cancelled caller must wait for the action's cleanup",
+                )
+            } finally {
+                queue.close()
+                queueScope.cancel()
+            }
+        }
+
+    /**
+     * A caller that gives up while its entry is still queued must not wait for
+     * the busy action ahead of it, and its action must never start afterwards.
+     */
+    @Test
+    fun callerCancelWhileQueuedSkipsTheActionAndReturnsAtOnce() =
+        runBlocking {
+            val queueScope = CoroutineScope(Dispatchers.Default + SupervisorJob())
+            val queue = GattOperationQueue(queueScope)
+            queue.start()
+            try {
+                val busyStarted = CompletableDeferred<Unit>()
+                val releaseBusy = CompletableDeferred<Unit>()
+                val busy =
+                    launch(Dispatchers.Default) {
+                        queue.enqueue(timeout = 30.seconds) {
+                            busyStarted.complete(Unit)
+                            releaseBusy.await()
+                        }
+                    }
+                busyStarted.await()
+
+                var queuedRan = false
+                val queued =
+                    launch(Dispatchers.Default) {
+                        runCatching {
+                            queue.enqueue(timeout = 30.seconds) { queuedRan = true }
+                        }
+                    }
+                // Let the second caller reach trySend while the queue is busy.
+                delay(100)
+
+                val elapsed = TimeSource.Monotonic.markNow()
+                queued.cancel()
+                queued.join()
+                // Nothing started, so there is no cleanup to wait for: blocking
+                // for the cleanup bound here would freeze the caller.
+                assertTrue(
+                    elapsed.elapsedNow() < 1.seconds,
+                    "cancelling a queued action must return without waiting for the busy one",
+                )
+
+                releaseBusy.complete(Unit)
+                busy.join()
+                assertFalse(queuedRan, "a cancelled queued action must never start")
+            } finally {
+                queue.close()
+                queueScope.cancel()
+            }
         }
 
     @Test
